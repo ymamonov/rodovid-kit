@@ -148,6 +148,7 @@
 | Музей Голодомору | https://holodomormuseum.org.ua/ | відкрито | Національна книга пам'яті |
 | Arolsen Archives | https://collections.arolsen-archives.org/ | помилка (503) | Остарбайтери, в'язні таборів, переміщені особи |
 | Яд Вашем | https://collections.yadvashem.org/en/names | відкрито | Жертви Голокосту |
+| straty.pl | https://straty.pl/ | не перевірено | Жертви німецьких репресій серед громадян довоєнної Польщі, зокрема із західних областей України |
 
 ## Некрополі
 
