@@ -14,6 +14,8 @@ const indexPath = join(target, 'pokazhchyk.json');
 const LARGE = 10 * 1024 * 1024; // більші файли лежать у velyki/ і не потрапляють у git
 const MAX = 500 * 1024 * 1024;
 const PAUSE = 1500;
+const IDLE = 120_000; // скільки чекати на наступний байт
+const TRIES = 3;
 
 const EXTENSIONS = {
   'application/pdf': '.pdf',
@@ -37,21 +39,61 @@ function reports() {
   return existsSync(extra) ? [...files, extra] : files;
 }
 
+// Рядок переліку: посилання голе, у кутових дужках або у вигляді [напис](адреса),
+// далі «| що це | кого стосується». Повертає або документ, або причину, чому не вийшло.
+function parseLine(raw) {
+  const text = raw.trim();
+  if (!/^[-*]\s+\S/.test(text)) return null;
+  const body = text.replace(/^[-*]\s+/, '');
+  const fields = body.split('|').map((field) => field.trim());
+  const index = fields.findIndex((field) => /https?:\/\//i.test(field));
+  if (index < 0) return { problem: 'немає посилання', text: body };
+
+  const field = fields[index];
+  const found = /<(https?:\/\/[^\s>]+)>|\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>|)\]]+)/i.exec(field);
+  if (!found) return { problem: 'не вдалося виділити адресу', text: body };
+  const label = /\[([^\]]+)\]\(/.exec(field)?.[1]?.trim() ?? '';
+  const written = (found[1] ?? found[2] ?? found[3]).replace(/[.,;:»"'*]+$/, '');
+
+  let url;
+  try {
+    const parsed = new URL(written);
+    if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('не http');
+    parsed.hash = ''; // позначка після # на сервер не йде, тож та сама сторінка не качається двічі
+    url = parsed.href;
+  } catch {
+    return { problem: 'хибна адреса', text: body };
+  }
+  return { url, title: fields[index + 1] || label, about: fields[index + 2] ?? '' };
+}
+
 function listedDocuments() {
   const found = new Map();
+  const problems = [];
   for (const path of reports().sort()) {
+    const source = path.slice(repo.length + 1);
     const section = /^## Документи\s*$([\s\S]*?)(?=^## |(?![\s\S]))/m.exec(readFileSync(path, 'utf8'))?.[1] ?? '';
-    for (const line of section.split('\n')) {
-      const match = /^[-*]\s+<?(https?:\/\/[^\s>|]+)>?\s*(?:\|([^|]*))?(?:\|(.*))?$/.exec(line.trim());
-      if (!match) continue;
-      const [, url, title = '', about = ''] = match;
-      const source = path.slice(repo.length + 1);
-      const known = found.get(url);
-      if (known) known.sources.push(source);
-      else found.set(url, { url, title: title.trim(), about: about.trim(), sources: [source] });
+    for (const [number, line] of section.split('\n').entries()) {
+      const parsed = parseLine(line);
+      if (!parsed) continue;
+      if (parsed.problem) {
+        problems.push({ source, line: number, ...parsed });
+        continue;
+      }
+      const known = found.get(parsed.url);
+      if (!known) {
+        found.set(parsed.url, { ...parsed, sources: [source] });
+        continue;
+      }
+      // Той самий документ назвали у двох звітах: зберігаємо обидві згадки, бо в них різні люди.
+      if (!known.sources.includes(source)) known.sources.push(source);
+      if (!known.title) known.title = parsed.title;
+      if (parsed.about && !known.about.split('; ').includes(parsed.about)) {
+        known.about = known.about ? `${known.about}; ${parsed.about}` : parsed.about;
+      }
     }
   }
-  return [...found.values()];
+  return { documents: [...found.values()], problems };
 }
 
 function fileName(id, url, extension) {
@@ -114,11 +156,11 @@ function withoutKeys(bytes) {
 
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
-async function download(id, item) {
+async function attempt(id, item) {
   const response = await fetchPublic(item.url, {
     headers: { 'user-agent': 'Mozilla/5.0 (compatible; personal-archive/1.0)', 'accept-language': 'uk,ru;q=0.8,pl;q=0.6,en;q=0.4' },
     max: MAX,
-    timeout: 180_000,
+    idle: IDLE,
   });
   const { type } = response;
   const mime = type.split(';')[0].trim().toLowerCase();
@@ -146,29 +188,79 @@ async function download(id, item) {
     const textName = name.replace(/\.html$/, '.txt');
     writeFileSync(join(target, directory, textName), `\ufeff${item.url}\n\n${text}\n`); // BOM: щоб браузер упізнав UTF-8
     saved.text = `dokumenty/${directory}/${textName}`;
-    // Мало тексту означає, що сторінку малює скрипт і збережена копія майже порожня.
-    if (text.length < 400) saved.warning = 'у збереженій сторінці майже немає тексту';
+    // Сторінка входу й сторінка, яку малює скрипт, зовні виглядають як успішно збережені.
+    if (/<input[^>]+type=["']?password/i.test(html)) saved.warning = 'схоже на сторінку входу, а не на документ';
+    else if (text.length < 400) saved.warning = 'у збереженій сторінці майже немає тексту';
   }
   return saved;
+}
+
+const REASONS = {
+  ECONNRESET: 'з’єднання обірвалося',
+  ETIMEDOUT: 'сайт не відповів вчасно',
+  ENOTFOUND: 'такого сайту не знайдено',
+  ECONNREFUSED: 'сайт не прийняв з’єднання',
+  EAI_AGAIN: 'немає інтернету або не працює DNS',
+  CERT_HAS_EXPIRED: 'сертифікат сайту протермінований',
+  ERR_TLS_CERT_ALTNAME_INVALID: 'сертифікат сайту виданий не на цю адресу',
+  DEPTH_ZERO_SELF_SIGNED_CERT: 'сертифікат сайту ніким не підтверджений',
+  ABORT_ERR: 'завантаження тривало надто довго',
+};
+
+function reason(error) {
+  const code = error.cause?.code ?? error.code;
+  if (error.status) return `сайт відповів ${error.status}`;
+  return REASONS[code] ?? error.message;
+}
+
+// Варто повторити: сайт перевантажений, тимчасова помилка або обрив. Решту повторювати марно.
+function repeatable(error) {
+  if ([408, 425, 429, 500, 502, 503, 504].includes(error.status)) return true;
+  const code = error.cause?.code ?? error.code;
+  if (['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN'].includes(code)) return true;
+  return /перестав відповідати/.test(error.message);
+}
+
+const sleep = (ms) => new Promise((done) => setTimeout(done, ms));
+
+async function download(id, item) {
+  for (let number = 1; ; number++) {
+    try {
+      return await attempt(id, item);
+    } catch (error) {
+      if (number >= TRIES || !repeatable(error)) throw error;
+      const wait = Math.min(error.retryAfter ?? number * 10, 120);
+      console.log(`${item.id} спроба ${number}: ${reason(error)}; чекаю ${wait} с і пробую ще раз`);
+      await sleep(wait * 1000);
+    }
+  }
 }
 
 function cell(text) {
   return String(text ?? '').replace(/\|/g, '\\|').replace(/\s+/g, ' ').trim();
 }
 
+function state(item) {
+  if (item.error) return `не збережено ${item.date}: ${item.error}`;
+  if (!item.file) return 'ще не завантажено';
+  // Покажчик не має обіцяти файл, якого немає: його могли не передати разом із репозиторієм.
+  if (!existsSync(join(repo, item.file))) return `файла немає на цьому комп'ютері (${item.file})`;
+  const size = item.bytes > 1024 * 1024 ? `${(item.bytes / 1024 / 1024).toFixed(1)} МБ` : `${Math.ceil(item.bytes / 1024)} КБ`;
+  return `збережено ${item.date}, ${size}${item.warning ? `; ${item.warning}` : ''}`;
+}
+
 function writeIndex(items) {
   // Через тимчасовий файл, щоб ніхто не прочитав покажчик недописаним.
   writeFileSync(`${indexPath}.tmp`, `${JSON.stringify(items, null, 2)}\n`);
   renameSync(`${indexPath}.tmp`, indexPath);
-  const size = (bytes) => (bytes > 1024 * 1024 ? `${(bytes / 1024 / 1024).toFixed(1)} МБ` : `${Math.ceil(bytes / 1024)} КБ`);
   const rows = items.map((item) =>
     [
       item.id,
       item.title,
       item.about,
       item.url,
-      item.file ? `\`${item.text ?? item.file}\`` : '',
-      item.file ? `збережено ${item.date}, ${size(item.bytes)}${item.warning ? `; ${item.warning}` : ''}` : `не збережено ${item.date}: ${item.error}`,
+      item.file && existsSync(join(repo, item.file)) ? `\`${item.text ?? item.file}\`` : '',
+      state(item),
       item.sources.map((source) => `\`${source}\``).join(', '),
     ].map(cell),
   );
@@ -179,7 +271,7 @@ function writeIndex(items) {
       '',
       'Створює `node scripts/zberezhy-dokumenty.mjs`, вручну не правити. Контрольні суми SHA-256 лежать у `pokazhchyk.json`.',
       '',
-      "| № | Документ | Кого стосується | Посилання | Файл | Стан | Звідки |",
+      '| № | Документ | Кого стосується | Посилання | Файл | Стан | Звідки |',
       '|---|---|---|---|---|---|---|',
       ...rows.map((row) => `| ${row.join(' | ')} |`),
       '',
@@ -189,8 +281,13 @@ function writeIndex(items) {
 
 mkdirSync(target, { recursive: true });
 const items = existsSync(indexPath) ? JSON.parse(readFileSync(indexPath, 'utf8')) : [];
+const { documents, problems } = listedDocuments();
+for (const problem of problems) {
+  console.log(`не розпізнано (${problem.problem}): ${problem.source}, рядок «${problem.text.slice(0, 80)}»`);
+}
+
 // Посилання, яке прибрали зі звітів і яке не вдалося зберегти, у покажчику не потрібне.
-const listedUrls = new Set(listedDocuments().map((document) => document.url));
+const listedUrls = new Set(documents.map((document) => document.url));
 for (let i = items.length - 1; i >= 0; i--) {
   if (!items[i].file && !listedUrls.has(items[i].url)) items.splice(i, 1);
 }
@@ -206,9 +303,10 @@ for (const item of items) {
 let nextId = Math.max(0, ...items.map((item) => Number(item.id.slice(1)))) + 1;
 let saved = 0;
 let failed = 0;
+let warned = 0;
 
 const byHost = new Map();
-for (const listed of listedDocuments()) {
+for (const listed of documents) {
   let item = items.find((known) => known.url === listed.url);
   if (!item) {
     item = { id: `D${String(nextId++).padStart(3, '0')}` };
@@ -221,14 +319,20 @@ for (const listed of listedDocuments()) {
 }
 
 async function save(item) {
+  // Старі відомості прибираємо до спроби, інакше після невдачі покажчик показуватиме
+  // розмір і шлях від минулого разу, яких уже немає.
+  for (const field of ['file', 'text', 'bytes', 'sha256', 'warning', 'error']) delete item[field];
   item.date = new Date().toISOString().slice(0, 10);
   try {
-    delete item.error;
     Object.assign(item, await download(item.id, item));
     saved++;
     console.log(`${item.id} збережено: ${item.file}`);
+    if (item.warning) {
+      warned++;
+      console.log(`${item.id} УВАГА: ${item.warning}`);
+    }
   } catch (error) {
-    item.error = error.cause?.code ?? error.message;
+    item.error = reason(error);
     failed++;
     console.log(`${item.id} не збережено (${item.error}): ${item.url}`);
   }
@@ -248,4 +352,7 @@ async function worker() {
 await Promise.all(Array.from({ length: 6 }, worker));
 
 writeIndex(items);
-console.log(`Нових: ${saved}, не вдалося: ${failed}, усього в покажчику: ${items.length}`);
+console.log(`Нових: ${saved}, не вдалося: ${failed}, із попередженням: ${warned}, усього в покажчику: ${items.length}`);
+if (failed || warned || problems.length) {
+  console.log('Незбережене й сумнівне варто передати людині через data/zapyty.md: подробиці в dokumenty/pokazhchyk.md');
+}

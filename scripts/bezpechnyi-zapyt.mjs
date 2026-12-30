@@ -44,16 +44,19 @@ function publicLookup(hostname, options, callback) {
   });
 }
 
-function request(url, headers, signal) {
+function request(url, headers, { idle, signal }) {
   const { protocol, hostname } = url;
   if (protocol !== 'http:' && protocol !== 'https:') throw new Error('дозволено лише http і https');
   const host = hostname.replace(/^\[|\]$/g, '');
   // Для адреси, записаної цифрами, Node не викликає lookup, тож перевіряємо її тут.
   if (isIP(host) && !isPublicAddress(host)) throw new Error('адреса не у відкритій мережі');
   return new Promise((done, fail) => {
-    (protocol === 'https:' ? https : http)
+    const sent = (protocol === 'https:' ? https : http)
       .get(url, { headers, signal, lookup: publicLookup, agent: false }, done)
       .on('error', fail);
+    // Час відлічується від останнього отриманого байта, а не від початку: велика книга
+    // качається скільки треба, а мовчазний сайт не тримає нас годинами.
+    sent.setTimeout(idle, () => sent.destroy(new Error('сайт перестав відповідати')));
   });
 }
 
@@ -71,11 +74,12 @@ function limiter(max) {
 const DECODERS = { gzip: createGunzip, 'x-gzip': createGunzip, deflate: createInflate, br: createBrotliDecompress };
 
 // Повертає { type, bytes }. Розмір рахує після розпакування, а не за заголовком сервера.
-export async function fetchPublic(address, { headers, max, timeout }) {
-  const signal = AbortSignal.timeout(timeout);
+// Помилка відповіді несе `status` і `retryAfter`, щоб той, хто викликав, міг повторити запит.
+export async function fetchPublic(address, { headers, max, idle = 120_000, overall = 3_600_000 }) {
+  const signal = AbortSignal.timeout(overall);
   let url = new URL(address);
   for (let hop = 0; hop <= REDIRECTS; hop++) {
-    const response = await request(url, { ...headers, 'accept-encoding': 'gzip, br' }, signal);
+    const response = await request(url, { ...headers, 'accept-encoding': 'gzip, br' }, { idle, signal });
     const { statusCode, headers: received } = response;
     if ([301, 302, 303, 307, 308].includes(statusCode) && received.location) {
       response.destroy();
@@ -84,7 +88,11 @@ export async function fetchPublic(address, { headers, max, timeout }) {
     }
     if (statusCode < 200 || statusCode > 299) {
       response.destroy();
-      throw new Error(`відповідь ${statusCode}`);
+      const error = new Error(`відповідь ${statusCode}`);
+      error.status = statusCode;
+      const after = Number(received['retry-after']);
+      if (Number.isFinite(after)) error.retryAfter = after;
+      throw error;
     }
     const encoding = (received['content-encoding'] ?? 'identity').trim().toLowerCase();
     if (encoding !== 'identity' && !DECODERS[encoding]) {
