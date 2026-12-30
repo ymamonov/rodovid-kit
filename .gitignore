@@ -1,0 +1,9 @@
+.DS_Store
+.idea/
+.playwright-mcp/
+.claude/settings.local.json
+CLAUDE.local.md
+# Збережені документи понад 10 МБ: лише на вашому комп'ютері
+dokumenty/velyki/
+# Документи з особистими номерами: лише на вашому комп'ютері
+materialy/pryvatni/
