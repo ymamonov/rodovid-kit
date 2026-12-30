@@ -75,11 +75,24 @@ const DECODERS = { gzip: createGunzip, 'x-gzip': createGunzip, deflate: createIn
 
 // Повертає { type, bytes }. Розмір рахує після розпакування, а не за заголовком сервера.
 // Помилка відповіді несе `status` і `retryAfter`, щоб той, хто викликав, міг повторити запит.
-export async function fetchPublic(address, { headers, max, idle = 120_000, overall = 3_600_000 }) {
+export async function fetchPublic(address, { headers, max, idle = 120_000, overall = 600_000 }) {
   const signal = AbortSignal.timeout(overall);
+  const stopped = (error) => {
+    if (!signal.aborted) throw error;
+    const reached = new Error(`завантаження тривало довше за ${Math.round(overall / 60_000)} хв`);
+    reached.fatal = true;
+    throw reached;
+  };
   let url = new URL(address);
   for (let hop = 0; hop <= REDIRECTS; hop++) {
-    const response = await request(url, { ...headers, 'accept-encoding': 'gzip, br' }, { idle, signal });
+    const response = await request(url, { ...headers, 'accept-encoding': 'gzip, br' }, { idle, signal }).catch((error) => {
+      // Зрив за загальним часом приходить як звичайний обрив з'єднання. Якщо не позначити
+      // його окремо, той, хто викликав, повторить запит і чекатиме ще стільки ж.
+      if (!signal.aborted) throw error;
+      const stopped = new Error(`завантаження тривало довше за ${Math.round(overall / 60_000)} хв`);
+      stopped.fatal = true;
+      throw stopped;
+    });
     const { statusCode, headers: received } = response;
     if ([301, 302, 303, 307, 308].includes(statusCode) && received.location) {
       response.destroy();
@@ -107,7 +120,7 @@ export async function fetchPublic(address, { headers, max, idle = 120_000, overa
       },
     });
     const decoder = DECODERS[encoding] ? [DECODERS[encoding]()] : [];
-    await pipeline([response, ...decoder, limiter(max), sink]);
+    await pipeline([response, ...decoder, limiter(max), sink]).catch(stopped);
     return { type: received['content-type'] ?? '', bytes: Buffer.concat(chunks) };
   }
   throw new Error('забагато переадресацій');

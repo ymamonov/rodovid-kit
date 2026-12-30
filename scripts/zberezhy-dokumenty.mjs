@@ -14,6 +14,8 @@ const indexPath = join(target, 'pokazhchyk.json');
 const LARGE = 10 * 1024 * 1024; // більші файли лежать у velyki/ і не потрапляють у git
 const MAX = 500 * 1024 * 1024;
 const PAUSE = 1500;
+// Сайти, які просять більшу паузу у своєму robots.txt (Crawl-delay), у мілісекундах.
+const SLOW = { 'geneteka.genealodzy.pl': 120_000 };
 const IDLE = 120_000; // скільки чекати на наступний байт
 const TRIES = 3;
 
@@ -39,32 +41,83 @@ function reports() {
   return existsSync(extra) ? [...files, extra] : files;
 }
 
+// Кінець голої адреси: пробіл або «|» біля пробілу. Дужки всередині адреси враховуємо,
+// бо вони є в назвах сторінок, а «|» без пробілів трапляється в адресах програмного доступу.
+function endOfUrl(text, start) {
+  let depth = 0;
+  let i = start;
+  for (; i < text.length; i++) {
+    const char = text[i];
+    if (/\s/.test(char) || char === '<' || char === '>' || char === ']') break;
+    if (char === '|' && (/\s/.test(text[i - 1] ?? ' ') || /\s/.test(text[i + 1] ?? ' '))) break;
+    if (char === '(') depth++;
+    else if (char === ')') {
+      if (depth === 0) break;
+      depth--;
+    }
+  }
+  while (i > start && /[.,;:»"'*]/.test(text[i - 1])) i--;
+  return i;
+}
+
+function closingBracket(text, open) {
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    if (text[i] === '(') depth++;
+    else if (text[i] === ')' && --depth === 0) return i;
+  }
+  return text.length;
+}
+
+// Знаходить усі адреси в рядку: голі, у кутових дужках і у вигляді [напис](адреса).
+function findUrls(body) {
+  const urls = [];
+  const search = /https?:\/\//gi;
+  let found;
+  while ((found = search.exec(body))) {
+    const start = found.index;
+    const before = body[start - 1];
+    let end;
+    if (before === '<') end = body.indexOf('>', start) < 0 ? body.length : body.indexOf('>', start);
+    else if (before === '(') end = closingBracket(body, start - 1);
+    else end = endOfUrl(body, start);
+    urls.push({ raw: body.slice(start, end), start, end });
+    search.lastIndex = Math.max(end, start + 1);
+  }
+  return urls;
+}
+
 // Рядок переліку: посилання голе, у кутових дужках або у вигляді [напис](адреса),
 // далі «| що це | кого стосується». Повертає або документ, або причину, чому не вийшло.
 function parseLine(raw) {
   const text = raw.trim();
-  if (!/^[-*]\s+\S/.test(text)) return null;
+  if (!/^[-*]\s+\S/.test(text)) {
+    // Рядок не з переліку, але з посиланням, легко пропустити очима: нехай буде видно.
+    return /https?:\/\//i.test(text) ? { problem: 'рядок не починається з «- »', text } : null;
+  }
   const body = text.replace(/^[-*]\s+/, '');
-  const fields = body.split('|').map((field) => field.trim());
-  const index = fields.findIndex((field) => /https?:\/\//i.test(field));
-  if (index < 0) return { problem: 'немає посилання', text: body };
+  const urls = findUrls(body);
+  if (!urls.length) return { problem: 'немає посилання', text: body };
 
-  const field = fields[index];
-  const found = /<(https?:\/\/[^\s>]+)>|\]\((https?:\/\/[^\s)]+)\)|(https?:\/\/[^\s<>|)\]]+)/i.exec(field);
-  if (!found) return { problem: 'не вдалося виділити адресу', text: body };
-  const label = /\[([^\]]+)\]\(/.exec(field)?.[1]?.trim() ?? '';
-  const written = (found[1] ?? found[2] ?? found[3]).replace(/[.,;:»"'*]+$/, '');
-
+  const [first] = urls;
   let url;
   try {
-    const parsed = new URL(written);
+    const parsed = new URL(first.raw);
     if (parsed.protocol !== 'http:' && parsed.protocol !== 'https:') throw new Error('не http');
     parsed.hash = ''; // позначка після # на сервер не йде, тож та сама сторінка не качається двічі
     url = parsed.href;
   } catch {
     return { problem: 'хибна адреса', text: body };
   }
-  return { url, title: fields[index + 1] || label, about: fields[index + 2] ?? '' };
+
+  // Поля ділимо вже без адреси, щоб «|» всередині неї не роз'їхався по стовпцях.
+  const masked = `${body.slice(0, first.start)}\u0000${body.slice(first.end)}`;
+  const fields = masked.split('|').map((field) => field.trim());
+  const index = fields.findIndex((field) => field.includes('\u0000'));
+  const label = /\[([^\]]+)\]\($/.exec(body.slice(0, first.start))?.[1]?.trim() ?? '';
+  const document = { url, title: fields[index + 1] || label, about: fields[index + 2] ?? '' };
+  if (urls.length > 1) document.note = 'у рядку кілька посилань, узято перше';
+  return document;
 }
 
 function listedDocuments() {
@@ -80,6 +133,7 @@ function listedDocuments() {
         problems.push({ source, line: number, ...parsed });
         continue;
       }
+      if (parsed.note) problems.push({ source, line: number, problem: parsed.note, text: line.trim() });
       const known = found.get(parsed.url);
       if (!known) {
         found.set(parsed.url, { ...parsed, sources: [source] });
@@ -215,6 +269,7 @@ function reason(error) {
 
 // Варто повторити: сайт перевантажений, тимчасова помилка або обрив. Решту повторювати марно.
 function repeatable(error) {
+  if (error.fatal) return false; // вичерпаний загальний час: друга спроба чекатиме стільки ж
   if ([408, 425, 429, 500, 502, 503, 504].includes(error.status)) return true;
   const code = error.cause?.code ?? error.code;
   if (['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN'].includes(code)) return true;
@@ -344,7 +399,7 @@ const queues = [...byHost.values()];
 async function worker() {
   for (let queue = queues.shift(); queue; queue = queues.shift()) {
     for (const [index, item] of queue.entries()) {
-      if (index) await new Promise((done) => setTimeout(done, PAUSE));
+      if (index) await sleep(SLOW[new URL(item.url).hostname] ?? PAUSE);
       await save(item);
     }
   }
