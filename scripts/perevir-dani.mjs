@@ -40,7 +40,9 @@ function duplicates(list, what) {
 // --- дерево ---
 
 const derevo = read('data/derevo.md');
-const people = rows(derevo, 'P').map(({ cells, line }) => ({
+const listed = rows(derevo, 'P');
+// У дереві дві таблиці: основна на сім стовпців і родичі без відомих батьків на чотири.
+const people = listed.filter(({ cells }) => cells.length >= 7).map(({ cells, line }) => ({
   code: cells[0],
   name: cells[1] ?? '',
   years: years(cells[2] ?? ''),
@@ -49,9 +51,18 @@ const people = rows(derevo, 'P').map(({ cells, line }) => ({
   spouse: (cells[6] ?? '').replace(/[?\s]/g, ''),
   line,
 }));
-duplicates(people.map((person) => person.code), 'Людина');
+const relatives = listed.filter(({ cells }) => cells.length < 7).map(({ cells }) => ({
+  code: cells[0],
+  name: cells[1] ?? '',
+  about: cells[2] ?? '',
+  years: { birth: null, death: null },
+  father: '',
+  mother: '',
+  spouse: '',
+}));
+duplicates([...people, ...relatives].map((person) => person.code), 'Людина');
 
-const byCode = new Map(people.map((person) => [person.code, person]));
+const byCode = new Map([...people, ...relatives].map((person) => [person.code, person]));
 const cards = new Map();
 const liudy = join(repo, 'data/liudy');
 if (existsSync(liudy)) {
@@ -59,6 +70,10 @@ if (existsSync(liudy)) {
     const match = /^(P\d+)\.md$/.exec(name);
     if (match) cards.set(match[1], readFileSync(join(liudy, name), 'utf8'));
   }
+}
+
+for (const person of relatives) {
+  if (!cards.has(person.code)) errors.push(`${person.code} ${person.name}: немає картки data/liudy/${person.code}.md`);
 }
 
 for (const person of people) {
@@ -100,6 +115,52 @@ for (const child of people) {
     const gap = role === 'батько' ? 1 : 0;
     if (parent.years.death && born - parent.years.death > gap) {
       warnings.push(`${who}: ${role} ${code} помер(ла) ${parent.years.death}, за ${born - parent.years.death} р. до народження дитини`);
+    }
+  }
+}
+
+// --- брати й сестри ---
+
+// Окремого стовпця для них немає: це люди зі спільним батьком або матір'ю.
+// Виводимо їх списком, бо з самої таблиці дерева їх не видно, а саме їхні записи
+// часто дають дівоче прізвище матері, село чи дату, яких бракує прямому предкові.
+const groups = new Map();
+for (const person of people) {
+  for (const [role, parent] of [['батько', person.father], ['мати', person.mother]]) {
+    if (!parent || !byCode.has(parent)) continue;
+    const key = `${role} ${parent}`;
+    if (!groups.has(key)) groups.set(key, []);
+    groups.get(key).push(person);
+  }
+}
+
+const together = new Map(); // хто з ким брат або сестра за деревом
+const family = [];
+for (const [key, children] of [...groups].sort()) {
+  if (children.length < 2) continue;
+  const parent = byCode.get(key.split(' ')[1]);
+  family.push(`  ${key} ${parent.name}: ` + children.map((child) => `${child.code} ${child.name}`.trim()).join(', '));
+  for (const child of children) {
+    if (!together.has(child.code)) together.set(child.code, new Set());
+    for (const other of children) if (other !== child) together.get(child.code).add(other.code);
+  }
+}
+
+// Рядок «Брати й сестри» в картці має вказувати на тих, хто існує.
+for (const [code, card] of cards) {
+  const line = /^- Брати й сестри:(.*)$/m.exec(card)?.[1] ?? '';
+  for (const link of new Set(line.match(/P\d+/g) ?? [])) {
+    if (!byCode.has(link)) {
+      errors.push(`${code}: у «Брати й сестри» стоїть ${link}, якого немає в дереві`);
+      continue;
+    }
+    // Суперечність є лише тоді, коли батьки відомі в обох і не збігаються. Якщо в когось
+    // із них батьків ще не внесено, це не помилка, а незавершена робота.
+    const mine = byCode.get(code);
+    const theirs = byCode.get(link);
+    const bothKnown = (mine?.father || mine?.mother) && (theirs.father || theirs.mother);
+    if (bothKnown && !together.get(code)?.has(link)) {
+      warnings.push(`${code}: ${link} названий братом чи сестрою, але батьки в дереві різні`);
     }
   }
 }
@@ -161,5 +222,16 @@ for (const file of ['data/derevo.md', 'data/kandydaty.md', 'data/dokazy.md', 'da
 
 for (const text of errors) console.log('ПОМИЛКА ', text);
 for (const text of warnings) console.log('увага    ', text);
-console.log(`Людей: ${people.length}, доказів: ${proofs.length}. Помилок: ${errors.length}, попереджень: ${warnings.length}.`);
+if (family.length) {
+  console.log('\nБрати й сестри за деревом:');
+  for (const text of family) console.log(text);
+}
+if (relatives.length) {
+  console.log('\nРодичі без відомих батьків:');
+  for (const person of relatives) console.log(`  ${person.code} ${person.name} — ${person.about}`);
+}
+console.log(
+  `\nУ дереві ${people.length}, родичів без батьків ${relatives.length}, доказів ${proofs.length}.` +
+    ` Помилок: ${errors.length}, попереджень: ${warnings.length}.`,
+);
 process.exit(errors.length ? 1 : 0);
