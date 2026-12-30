@@ -3,11 +3,31 @@
   "permissions": {
     "allow": [
       "WebSearch",
-      "WebFetch",
+      "WebFetch(domain:ridni.org)",
+      "WebFetch(domain:uk.wikipedia.org)",
+      "WebFetch(domain:uk.wikisource.org)",
+      "WebFetch(domain:commons.wikimedia.org)",
+      "WebFetch(domain:upload.wikimedia.org)",
+      "WebFetch(domain:thumb.wikimedia.org)",
+      "WebFetch(domain:pra.in.ua)",
+      "WebFetch(domain:inspector.duckarchive.com)",
+      "WebFetch(domain:openheritage.online)",
+      "WebFetch(domain:genealogia.com.ua)",
+      "WebFetch(domain:geneteka.genealodzy.pl)",
+      "WebFetch(domain:metryki.genealodzy.pl)",
+      "WebFetch(domain:www.szukajwarchiwach.gov.pl)",
+      "WebFetch(domain:www.geshergalicia.org)",
+      "WebFetch(domain:jri-poland.org)",
+      "WebFetch(domain:data.matricula-online.eu)",
+      "WebFetch(domain:memory-book.ua)",
+      "WebFetch(domain:avr.org.ua)",
+      "WebFetch(domain:holodomormuseum.org.ua)",
+      "WebFetch(domain:collections.yadvashem.org)",
       "Bash(node scripts/zberezhy-dokumenty.mjs)",
-      "Bash(git status *)",
-      "Bash(git diff *)",
-      "Bash(git log *)"
+      "Bash(git status)",
+      "Bash(git diff)",
+      "Bash(git diff --stat)",
+      "Bash(git log --oneline)"
     ]
   }
 }

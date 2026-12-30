@@ -6,6 +6,7 @@ import { createHash } from 'node:crypto';
 import { existsSync, mkdirSync, readFileSync, readdirSync, renameSync, writeFileSync } from 'node:fs';
 import { dirname, extname, join, resolve } from 'node:path';
 import { fileURLToPath } from 'node:url';
+import { fetchPublic } from './bezpechnyi-zapyt.mjs';
 
 const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const target = join(repo, 'dokumenty');
@@ -114,16 +115,14 @@ function withoutKeys(bytes) {
 const sha256 = (bytes) => createHash('sha256').update(bytes).digest('hex');
 
 async function download(id, item) {
-  const response = await fetch(item.url, {
+  const response = await fetchPublic(item.url, {
     headers: { 'user-agent': 'Mozilla/5.0 (compatible; personal-archive/1.0)', 'accept-language': 'uk,ru;q=0.8,pl;q=0.6,en;q=0.4' },
-    signal: AbortSignal.timeout(180_000),
+    max: MAX,
+    timeout: 180_000,
   });
-  if (!response.ok) throw new Error(`відповідь ${response.status}`);
-  if (Number(response.headers.get('content-length')) > MAX) throw new Error('файл більший за 500 МБ');
-
-  const type = response.headers.get('content-type') ?? '';
+  const { type } = response;
   const mime = type.split(';')[0].trim().toLowerCase();
-  let bytes = Buffer.from(await response.arrayBuffer());
+  let { bytes } = response;
   if (!bytes.length) throw new Error('порожня відповідь');
 
   const extension = EXTENSIONS[mime] ?? (extname(new URL(item.url).pathname).toLowerCase().match(/^\.\w{1,5}$/)?.[0] || '.bin');
