@@ -12,7 +12,10 @@ const repo = resolve(dirname(fileURLToPath(import.meta.url)), '..');
 const target = join(repo, 'dokumenty');
 const indexPath = join(target, 'pokazhchyk.json');
 const LARGE = 10 * 1024 * 1024; // більші файли лежать у velyki/ і не потрапляють у git
-const MAX = 500 * 1024 * 1024;
+// Межа на один файл. Зведена метрична книга архіву важить 300-600 МБ, а потрібні з неї
+// три сторінки, які агент і так читав окремими кадрами. Качати її цілком означає згаяти
+// пів раунду й засмітити диск, тож такі посилання лишаємо людині.
+const MAX = 60 * 1024 * 1024;
 const PAUSE = 1500;
 // Сайти, які просять більшу паузу у своєму robots.txt (Crawl-delay), у мілісекундах.
 const SLOW = { 'geneteka.genealodzy.pl': 120_000 };
@@ -269,7 +272,7 @@ function reason(error) {
 
 // Варто повторити: сайт перевантажений, тимчасова помилка або обрив. Решту повторювати марно.
 function repeatable(error) {
-  if (error.fatal) return false; // вичерпаний загальний час: друга спроба чекатиме стільки ж
+  if (error.fatal || error.tooLarge) return false; // вичерпаний час або завеликий файл: удруге буде те саме
   if ([408, 425, 429, 500, 502, 503, 504].includes(error.status)) return true;
   const code = error.cause?.code ?? error.code;
   if (['ECONNRESET', 'ETIMEDOUT', 'EAI_AGAIN'].includes(code)) return true;
@@ -296,6 +299,7 @@ function cell(text) {
 }
 
 function state(item) {
+  if (item.skipped) return `не зберігаємо — ${item.skipped}. Відкрийте за посиланням або завантажте самі`;
   if (item.error) return `не збережено ${item.date}: ${item.error}`;
   if (!item.file) return 'ще не завантажено';
   // Покажчик не має обіцяти файл, якого немає: його могли не передати разом із репозиторієм.
@@ -359,6 +363,7 @@ let nextId = Math.max(0, ...items.map((item) => Number(item.id.slice(1)))) + 1;
 let saved = 0;
 let failed = 0;
 let warned = 0;
+let skipped = 0;
 
 const byHost = new Map();
 for (const listed of documents) {
@@ -376,7 +381,7 @@ for (const listed of documents) {
 async function save(item) {
   // Старі відомості прибираємо до спроби, інакше після невдачі покажчик показуватиме
   // розмір і шлях від минулого разу, яких уже немає.
-  for (const field of ['file', 'text', 'bytes', 'sha256', 'warning', 'error']) delete item[field];
+  for (const field of ['file', 'text', 'bytes', 'sha256', 'warning', 'error', 'skipped']) delete item[field];
   item.date = new Date().toISOString().slice(0, 10);
   try {
     Object.assign(item, await download(item.id, item));
@@ -387,9 +392,16 @@ async function save(item) {
       console.log(`${item.id} УВАГА: ${item.warning}`);
     }
   } catch (error) {
-    item.error = reason(error);
-    failed++;
-    console.log(`${item.id} не збережено (${item.error}): ${item.url}`);
+    // Завеликий файл не є невдачею: ми свідомо його не беремо, і людина відкриє посилання сама.
+    if (error.tooLarge) {
+      item.skipped = error.message;
+      skipped++;
+      console.log(`${item.id} не зберігаємо (${item.skipped}): ${item.url}`);
+    } else {
+      item.error = reason(error);
+      failed++;
+      console.log(`${item.id} не збережено (${item.error}): ${item.url}`);
+    }
   }
   writeIndex(items);
 }
@@ -407,7 +419,9 @@ async function worker() {
 await Promise.all(Array.from({ length: 6 }, worker));
 
 writeIndex(items);
-console.log(`Нових: ${saved}, не вдалося: ${failed}, із попередженням: ${warned}, усього в покажчику: ${items.length}`);
-if (failed || warned || problems.length) {
+console.log(
+  `Нових: ${saved}, не вдалося: ${failed}, завеликих: ${skipped}, із попередженням: ${warned}, усього в покажчику: ${items.length}`,
+);
+if (failed || warned || skipped || problems.length) {
   console.log('Незбережене й сумнівне варто передати людині через data/zapyty.md: подробиці в dokumenty/pokazhchyk.md');
 }

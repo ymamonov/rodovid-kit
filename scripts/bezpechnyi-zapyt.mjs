@@ -60,12 +60,26 @@ function request(url, headers, { idle, signal }) {
   });
 }
 
+const megabytes = (bytes) => {
+  const value = bytes / 1024 / 1024;
+  return value >= 10 ? Math.round(value) : Math.round(value * 10) / 10;
+};
+
+function tooLarge(size, max) {
+  const error = new Error(
+    size ? `завеликий файл, ${megabytes(size)} МБ (межа ${megabytes(max)} МБ)` : `файл більший за ${megabytes(max)} МБ`,
+  );
+  error.tooLarge = true;
+  if (size) error.size = size;
+  return error;
+}
+
 function limiter(max) {
   let total = 0;
   return new Transform({
     transform(chunk, encoding, callback) {
       total += chunk.length;
-      if (total > max) callback(new Error(`файл більший за ${Math.round(max / 1024 / 1024)} МБ`));
+      if (total > max) callback(tooLarge(0, max));
       else callback(null, chunk);
     },
   });
@@ -85,14 +99,9 @@ export async function fetchPublic(address, { headers, max, idle = 120_000, overa
   };
   let url = new URL(address);
   for (let hop = 0; hop <= REDIRECTS; hop++) {
-    const response = await request(url, { ...headers, 'accept-encoding': 'gzip, br' }, { idle, signal }).catch((error) => {
-      // Зрив за загальним часом приходить як звичайний обрив з'єднання. Якщо не позначити
-      // його окремо, той, хто викликав, повторить запит і чекатиме ще стільки ж.
-      if (!signal.aborted) throw error;
-      const stopped = new Error(`завантаження тривало довше за ${Math.round(overall / 60_000)} хв`);
-      stopped.fatal = true;
-      throw stopped;
-    });
+    // Зрив за загальним часом приходить як звичайний обрив з'єднання. Якщо не позначити
+    // його окремо, той, хто викликав, повторить запит і чекатиме ще стільки ж.
+    const response = await request(url, { ...headers, 'accept-encoding': 'gzip, br' }, { idle, signal }).catch(stopped);
     const { statusCode, headers: received } = response;
     if ([301, 302, 303, 307, 308].includes(statusCode) && received.location) {
       response.destroy();
@@ -106,6 +115,14 @@ export async function fetchPublic(address, { headers, max, idle = 120_000, overa
       const after = Number(received['retry-after']);
       if (Number.isFinite(after)) error.retryAfter = after;
       throw error;
+    }
+    // Розмір, обіцяний сервером, перевіряємо до тіла відповіді: інакше метрична книга на
+    // 400 МБ викачається цілком лише для того, щоб її відкинули. Стиснене тіло не буває
+    // меншим за межу, коли розпаковане її перевищує, тож перевірка безпечна за будь-якого стиснення.
+    const declared = Number(received['content-length']);
+    if (Number.isFinite(declared) && declared > max) {
+      response.destroy();
+      throw tooLarge(declared, max);
     }
     const encoding = (received['content-encoding'] ?? 'identity').trim().toLowerCase();
     if (encoding !== 'identity' && !DECODERS[encoding]) {
